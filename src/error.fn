@@ -1,0 +1,29 @@
+package xmlstream
+
+import std.format
+import std.text
+
+// Tells what is wrong with a document, and where.
+struct Error {
+    // Counts lines from one.
+    Line usize
+    // Counts bytes from one, from the start of the line.
+    Column usize
+    // Tells what is wrong.
+    Message String
+
+    // Returns the same error again.
+    fn Copy(self) Error {
+        Error {
+            Line = self.Line
+            Column = self.Column
+            Message = text.Copy(self.Message)
+        }
+    }
+}
+
+// Returns an error in words.
+fn Reason(error Error) String {
+    "line " + format.Usize(error.Line) + ", column " +
+        format.Usize(error.Column) + ": " + error.Message
+}

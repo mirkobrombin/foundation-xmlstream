@@ -1,0 +1,199 @@
+package xmlstream
+
+import octets
+
+methods Reader {
+    // Reads `<?xml version="1.0"?>`, which may only stand at the start.
+    fn declaration(&self) Result<void, String> {
+        const end = declarationEnd(self.data)
+        if end == 0 return .Ok
+        const bad = "the declaration is not right"
+        self.at = 5
+        var next usize = 0
+        while true {
+            const before = self.at
+            self.blanks()
+            if self.stands("?>") break
+            if before == self.at return .Err(bad)
+            const start = self.at
+            const after = self.declared(next) else {
+                self.begin = start
+                return .Err(bad)
+            }
+            next = after
+        }
+        if next == 0 return .Err(bad)
+        self.at = end
+        .Ok
+    }
+}
+
+methods Reader {
+    // Reads a part of the declaration. The parts have an order, and what is
+    // returned is the first that may follow.
+    fn declared(&self, next usize) Option<usize> {
+        const start = self.at
+        const end = nameEnd(self.data, start)
+        self.at = end
+        self.blanks()
+        if !self.stands("=") return .None
+        self.at += 1
+        self.blanks()
+        const from = self.at + 1
+        const close = self.quoted() else {
+            return .None
+        }
+        const name = wordsOf(self.data, start, end)
+        const place = placeOf(name, wordsOf(self.data, from, close))
+        // The version is always there, and the first of all.
+        if place <= next || next == 0 && place != 1 return .None
+        .Some(place)
+    }
+
+    // Reads over the document type.
+    fn doctype(&self) Result<Kind, String> {
+        if self.hasRoot || self.hasDoctype {
+            return .Err("the document type is in a wrong place")
+        }
+        self.hasDoctype = true
+        self.at += 9
+        const before = self.at
+        self.blanks()
+        const start = self.at
+        const end = nameEnd(self.data, start)
+        if before == start || end == start {
+            return .Err("the document type has no name")
+        }
+        self.nameStart = start
+        self.nameEnd = end
+        self.at = end
+        self.blanks()
+        const from = self.at
+        self.typeEnd() else message {
+            return .Err(message)
+        }
+        self.at += 1
+        self.hold(.Doctype, from, self.at - 1)
+    }
+
+    // Goes to the `>` that ends the document type.
+    fn typeEnd(&self) Result<void, String> {
+        while self.at < self.data.Len() {
+            const byte = self.data.At(self.at)
+            if byte == 62 return .Ok
+            if byte == 60 return .Err("the document type is not right")
+            if byte == 91 {
+                self.at += 1
+                self.over() else message {
+                    return .Err(message)
+                }
+            }
+            if byte == 34 || byte == 39 {
+                self.overQuoted(byte) else message {
+                    return .Err(message)
+                }
+            }
+            self.at += 1
+        }
+        .Err("the document type does not end")
+    }
+
+    // Goes to the `]` that ends the declarations in the document type.
+    fn over(&self) Result<void, String> {
+        var isInside = false
+        while self.at < self.data.Len() {
+            const byte = self.data.At(self.at)
+            if byte == 93 && !isInside return .Ok
+            const isNote = byte == 60 && self.isNote()
+            const end = self.partEnd(byte, isNote, isInside) else message {
+                return .Err(message)
+            }
+            if !isNote {
+                isInside = byte != 62 && (isInside || byte == 60)
+            }
+            self.at = end
+        }
+        .Err("the document type does not end")
+    }
+
+    // Returns the place behind a comment, a quoted value or a single byte.
+    fn partEnd(
+        &self,
+        byte u64,
+        isNote bool,
+        isInside bool
+    ) Result<usize, String> {
+        if isNote {
+            self.overNote() else message {
+                return .Err(message)
+            }
+        }
+        if (byte == 34 || byte == 39) && isInside {
+            self.overQuoted(byte) else message {
+                return .Err(message)
+            }
+        }
+        .Ok(self.at + 1)
+    }
+
+    fn isNote(self) bool {
+        self.stands("<!--") || self.stands("<?")
+    }
+
+    // Goes to the last byte of a comment or a note.
+    fn overNote(&self) Result<void, String> {
+        var mark = "?>"
+        var skipped usize = 2
+        if self.stands("<!--") {
+            mark = "-->"
+            skipped = 4
+        }
+        const part = octets.FromText(mark)
+        const end = self.data.FindPart(part, self.at + skipped) else {
+            return .Err("a comment does not end")
+        }
+        self.at = end + part.Len() - 1
+        .Ok
+    }
+
+    fn overQuoted(&self, quote u64) Result<void, String> {
+        const end = self.data.Find(quote, self.at + 1) else {
+            return .Err("a value does not end")
+        }
+        self.at = end
+        .Ok
+    }
+}
+
+// Returns which part of the declaration this is, or zero when it is wrong.
+fn placeOf(name String, value String) usize {
+    if name == "version" && isVersion(value) return 1
+    if name == "encoding" && isEncoding(value) return 2
+    const isSwitch = value == "yes" || value == "no"
+    if name == "standalone" && isSwitch return 3
+    0
+}
+
+fn isVersion(value String) bool {
+    const data = octets.FromText(value)
+    if data.Len() < 3 || data.Big(0, 2) != 12590 return false
+    var at usize = 2
+    while at < data.Len() {
+        if !isDigit(data.At(at)) return false
+        at += 1
+    }
+    true
+}
+
+fn isEncoding(value String) bool {
+    const data = octets.FromText(value)
+    if data.IsEmpty() || !isLetter(data.At(0)) return false
+    var at usize = 1
+    while at < data.Len() {
+        const byte = data.At(at)
+        const isMark = byte == 45 || byte == 46 || byte == 95
+        if !isLetter(byte) && !isDigit(byte) && !isMark return false
+        at += 1
+    }
+    true
+}

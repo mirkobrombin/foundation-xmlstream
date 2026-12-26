@@ -1,0 +1,136 @@
+package xmlstream
+
+import octets
+
+// Tells what a part of a document is, for its blanks and references mean
+// different things.
+enum style {
+    Words
+    Value
+    Raw
+}
+
+fn isRaw(manner style) bool {
+    match manner {
+        Raw: true
+        _: false
+    }
+}
+
+fn isValue(manner style) bool {
+    match manner {
+        Value: true
+        _: false
+    }
+}
+
+// What stands for one character, such as `&lt;` or `&#233;`.
+struct reference {
+    code u64
+    // Holds the place behind the semicolon.
+    end usize
+}
+
+fn digitOf(byte u64, base u64) Option<u64> {
+    if isDigit(byte) return .Some(byte - 48)
+    if base == 10 return .None
+    if byte >= 97 && byte <= 102 return .Some(byte - 87)
+    if byte >= 65 && byte <= 70 return .Some(byte - 55)
+    .None
+}
+
+// Reads the digits of a reference up to the semicolon.
+fn numbered(data octets.Octets, start usize, base u64) Option<reference> {
+    var at = start
+    var code u64 = 0
+    while at < data.Len() && data.At(at) != 59 {
+        const digit = digitOf(data.At(at), base) else {
+            return .None
+        }
+        code = code * base + digit
+        if code > 1114111 return .None
+        at += 1
+    }
+    if at == start || at >= data.Len() || !isAllowed(code) return .None
+    .Some(reference { code = code end = at + 1 })
+}
+
+fn namedCode(data octets.Octets, start usize, end usize) u64 {
+    if isSame(data, start, end, "lt") return 60
+    if isSame(data, start, end, "gt") return 62
+    if isSame(data, start, end, "amp") return 38
+    if isSame(data, start, end, "quot") return 34
+    if isSame(data, start, end, "apos") return 39
+    0
+}
+
+// Reads the reference that starts with the `&` at a place.
+fn referenceAt(data octets.Octets, start usize) Option<reference> {
+    const at = start + 1
+    if at + 1 >= data.Len() return .None
+    if data.At(at) == 35 {
+        if data.At(at + 1) == 120 return numbered(data, at + 2, 16)
+        return numbered(data, at + 1, 10)
+    }
+    const end = nameEnd(data, at)
+    if end == at || end >= data.Len() || data.At(end) != 59 return .None
+    const code = namedCode(data, at, end)
+    if code == 0 return .None
+    .Some(reference { code = code end = end + 1 })
+}
+
+// Adds what stands between two places, with references and the ends of lines
+// replaced. All blanks become spaces in an attribute.
+fn addDecoded(
+    &out octets.Octets,
+    data octets.Octets,
+    start usize,
+    end usize,
+    manner style
+) void {
+    var from = start
+    var at = start
+    while at < end {
+        const byte = data.At(at)
+        if byte > 38 || byte == 32 {
+            at += 1
+            continue
+        }
+        const next = decodedAt(data, at, manner)
+        if next.end == at {
+            at += 1
+            continue
+        }
+        out.AddPart(data, from, at)
+        out.PushCode(next.code)
+        at = next.end
+        from = at
+    }
+    out.AddPart(data, from, end)
+}
+
+// Returns what a byte becomes, with the same place when it stays as it is.
+fn decodedAt(data octets.Octets, at usize, manner style) reference {
+    const same = reference { code = 0 end = at }
+    const byte = data.At(at)
+    if byte == 38 && !isRaw(manner) {
+        const found = referenceAt(data, at) else {
+            return same
+        }
+        return found
+    }
+    if !isBlank(byte) return same
+    const isValue = isValue(manner)
+    var code u64 = 10
+    if isValue {
+        code = 32
+    }
+    if byte == 13 {
+        if at + 1 < data.Len() && data.At(at + 1) == 10 {
+            return reference { code = code end = at + 2 }
+        }
+        return reference { code = code end = at + 1 }
+    }
+    if isValue return reference { code = code end = at + 1 }
+    same
+}

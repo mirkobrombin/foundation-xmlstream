@@ -1,0 +1,244 @@
+package xmlstream
+
+import octets
+import std.text
+
+methods Reader {
+    // Reads the next thing. What goes wrong did so at `begin`.
+    fn step(&self) Result<Kind, String> {
+        self.isPlain = true
+        self.isRaw = false
+        if self.isEmpty {
+            self.isEmpty = false
+            self.isOver = true
+            return .Ok(.End)
+        }
+        if self.isOver {
+            self.isOver = false
+            self.close()
+        }
+        self.attributes.Truncate(0)
+        if self.at == 0 {
+            self.declaration() else message {
+                return .Err(message)
+            }
+        }
+        if self.open.IsEmpty() {
+            self.blanks()
+        }
+        self.begin = self.at
+        if self.at >= self.data.Len() return self.finished()
+        if self.data.At(self.at) != 60 return self.words()
+        self.markup()
+    }
+
+    // Goes to the next byte that is not blank.
+    fn blanks(&self) void {
+        while self.at < self.data.Len() && isBlank(self.data.At(self.at)) {
+            self.at += 1
+        }
+    }
+
+    // Tells whether a text stands at the current place.
+    fn stands(self, value String) bool {
+        const end = self.at + usize.From(text.ByteLen(value))
+        end <= self.data.Len() && isSame(self.data, self.at, end, value)
+    }
+
+    fn finished(self) Result<Kind, String> {
+        if !self.open.IsEmpty() {
+            const last = self.open.Len() - 1
+            const name = wordsOf(
+                self.data,
+                usize.From(self.open.At(last, 0)),
+                usize.From(self.open.At(last, 1))
+            )
+            return .Err("the element " + name + " does not end")
+        }
+        if !self.hasRoot return .Err("there is no element")
+        .Ok(.Finished)
+    }
+
+    fn markup(&self) Result<Kind, String> {
+        if self.at + 1 >= self.data.Len() return .Err("a tag does not end")
+        const next = self.data.At(self.at + 1)
+        if next == 47 return self.endTag()
+        if next == 63 return self.instruction()
+        if next == 33 return self.special()
+        self.startTag()
+    }
+
+    // Reads what starts with `<!`.
+    fn special(&self) Result<Kind, String> {
+        if self.stands("<!--") return self.comment()
+        if self.stands("<![CDATA[") return self.section()
+        if self.stands("<!DOCTYPE") return self.doctype()
+        .Err("there is no such tag")
+    }
+
+    fn comment(&self) Result<Kind, String> {
+        const start = self.at + 4
+        const end = self.data.FindPart(octets.FromText("--"), start) else {
+            return .Err("a comment does not end")
+        }
+        if end + 2 >= self.data.Len() || self.data.At(end + 2) != 62 {
+            return .Err("a comment has two dashes in it")
+        }
+        self.at = end + 3
+        self.hold(.Comment, start, end)
+    }
+
+    fn section(&self) Result<Kind, String> {
+        if self.open.IsEmpty() return .Err("text is outside of the element")
+        const start = self.at + 9
+        const end = self.data.FindPart(octets.FromText("]]>"), start) else {
+            return .Err("a section does not end")
+        }
+        self.at = end + 3
+        self.hold(.Text, start, end)
+    }
+
+    // Keeps a part that has no references.
+    fn hold(
+        &self,
+        kind Kind,
+        start usize,
+        end usize
+    ) Result<Kind, String> {
+        self.isRaw = true
+        self.start = start
+        self.end = end
+        var at = start
+        while at < end {
+            const byte = self.data.At(at)
+            if byte < 32 || byte == 239 {
+                self.look(at) else message {
+                    return .Err(message)
+                }
+            }
+            at += 1
+        }
+        .Ok(kind)
+    }
+
+    // Looks at a byte that may belong to a character which is not allowed.
+    fn look(&self, at usize) Result<void, String> {
+        if self.data.At(at) == 13 {
+            self.isPlain = false
+        }
+        if isAllowed(signAt(self.data, at).code) return .Ok
+        self.begin = at
+        .Err("a character is not allowed")
+    }
+
+    fn instruction(&self) Result<Kind, String> {
+        const start = self.at + 2
+        const end = nameEnd(self.data, start)
+        if end == start return .Err("a note has no name")
+        if isReserved(self.data, start, end) {
+            return .Err("a declaration is not at the start")
+        }
+        const close = self.data.FindPart(octets.FromText("?>"), end) else {
+            return .Err("a note does not end")
+        }
+        if close != end && !isBlank(self.data.At(end)) {
+            return .Err("a note has a bad name")
+        }
+        self.nameStart = start
+        self.nameEnd = end
+        self.at = end
+        self.blanks()
+        var from = self.at
+        if from > close {
+            from = close
+        }
+        self.at = close + 2
+        self.hold(.Instruction, from, close)
+    }
+
+    // Reads text up to the next tag.
+    fn words(&self) Result<Kind, String> {
+        if self.open.IsEmpty() return .Err("text is outside of the element")
+        const start = self.at
+        var at = start
+        while at < self.data.Len() {
+            const byte = self.data.At(at)
+            if byte == 60 break
+            if byte > 93 && byte != 239 || byte > 38 && byte < 93 {
+                at += 1
+                continue
+            }
+            const next = self.odd(at) else message {
+                self.begin = at
+                return .Err(message)
+            }
+            at = next
+        }
+        self.start = start
+        self.end = at
+        self.at = at
+        .Ok(.Text)
+    }
+
+    // Looks at a byte in a text that may mean something, and returns the place
+    // of the next one.
+    fn odd(&self, at usize) Result<usize, String> {
+        const byte = self.data.At(at)
+        if byte == 38 {
+            self.isPlain = false
+            const found = referenceAt(self.data, at) else {
+                return .Err(badReference(self.data, at))
+            }
+            return .Ok(found.end)
+        }
+        if byte == 93 {
+            if self.data.Holds(octets.FromText("]]>"), at) {
+                return .Err("there is ]]> in a text")
+            }
+            return .Ok(at + 1)
+        }
+        if byte < 32 || byte == 239 {
+            self.look(at) else message {
+                return .Err(message)
+            }
+        }
+        .Ok(at + 1)
+    }
+
+    fn faultAt(self, message String) Error {
+        var line usize = 1
+        var start usize = 0
+        var at usize = 0
+        while at < self.begin && at < self.data.Len() {
+            const byte = self.data.At(at)
+            at += 1
+            if byte == 10 {
+                line += 1
+                start = at
+            }
+        }
+        Error {
+            Line = line
+            Column = at - start + 1
+            Message = text.Copy(message)
+        }
+    }
+}
+
+fn badReference(data octets.Octets, at usize) String {
+    const end = nameEnd(data, at + 1)
+    if end > at + 1 && end < data.Len() && data.At(end) == 59 {
+        return "the entity " + wordsOf(data, at + 1, end) + " is not known"
+    }
+    "there is a bad reference"
+}
+
+// Tells whether a name is `xml`, however it is written.
+fn isReserved(data octets.Octets, start usize, end usize) bool {
+    if end - start != 3 return false
+    const word = data.Big(start, 3)
+    // Small and large letters differ in one bit.
+    const small = word / 65536 % 32 * 65536 + word / 256 % 32 * 256 +
+        word % 32
+    small == 1576204 && data.At(start + 1) != 45
+}

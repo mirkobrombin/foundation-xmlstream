@@ -1,0 +1,290 @@
+package xmlstream
+
+import octets
+import std.text
+import vec
+
+// Writes a document from its start to its end. What cannot be written is
+// noted, and `Finish` returns the first such error, so the calls before need no
+// care.
+struct Writer {
+    data octets.Octets
+    // Holds the names of the open elements one after the other, and where each
+    // one starts.
+    names octets.Octets
+    starts vec.Words
+    // Holds what one step to the right is. Nothing is put between the elements
+    // when it is empty.
+    indent String
+    // Tells that the tag which has just begun can get attributes.
+    isOpen bool
+    // Tells that the current element has text, so that no blanks may be added.
+    hasText bool
+    hasRoot bool
+    // Holds the names of the attributes of this tag, with a blank behind each.
+    taken octets.Octets
+    problem String
+
+    // Writes that this is XML in UTF-8. It belongs at the start.
+    fn Declare(&self) void {
+        if !self.data.IsEmpty() || self.hasRoot {
+            self.fail("the declaration is not at the start")
+        }
+        self.data.AddText("<?xml version=\"1.0\" encoding=\"UTF-8\"?>")
+        if self.indent == "" {
+            self.data.Push(10)
+        }
+    }
+
+    // Begins an element.
+    fn Start(&self, name String) void {
+        const word = octets.FromText(name)
+        if !isName(word) {
+            self.fail("the name " + name + " cannot be used")
+        }
+        if self.starts.IsEmpty() && self.hasRoot {
+            self.fail("there is a second element")
+        }
+        self.closeTag()
+        self.line()
+        self.data.Push(60)
+        self.data.Add(word)
+        // The lowest bit tells whether the element around this one has text.
+        var place = u64.From(self.names.Len()) * 2
+        if self.hasText {
+            place += 1
+        }
+        self.starts.Push(place)
+        self.names.Add(word)
+        self.taken.Clear()
+        self.isOpen = true
+        self.hasText = false
+        self.hasRoot = true
+    }
+
+    // Gives the element that has just begun an attribute.
+    fn Attribute(&self, name String, value String) void {
+        if !self.isOpen {
+            self.fail("the attribute " + name + " comes too late")
+        }
+        const word = octets.FromText(name)
+        if !isName(word) {
+            self.fail("the name " + name + " cannot be used")
+        }
+        const start = self.taken.Len()
+        self.taken.Push(32)
+        self.taken.Add(word)
+        self.taken.Push(32)
+        if start > 0 && self.isTaken(start) {
+            self.fail("the attribute " + name + " is there twice")
+        }
+        self.data.Push(32)
+        self.data.Add(word)
+        // This is `="`.
+        self.data.PushLittle(8765, 2)
+        self.escape(value, true)
+        self.data.Push(34)
+    }
+
+    // Writes text into the current element.
+    fn Text(&self, value String) void {
+        self.closeTag()
+        if self.starts.IsEmpty() {
+            self.fail("text is outside of the element")
+        }
+        self.hasText = true
+        self.escape(value, false)
+    }
+
+    // Writes an element with nothing but a text in it.
+    fn Element(&self, name String, value String) void {
+        self.Start(name)
+        if value != "" {
+            self.Text(value)
+        }
+        self.End()
+    }
+
+    // Writes a comment.
+    fn Comment(&self, value String) void {
+        if text.Contains(value + "-", "--") || !IsWritable(value) {
+            self.fail("a comment has two dashes or a bad character in it")
+        }
+        self.closeTag()
+        self.line()
+        self.data.AddText("<!--" + value + "-->")
+    }
+
+    // Writes a note for a program, such as `<?xml-stylesheet ... ?>`.
+    fn Instruction(&self, name String, value String) void {
+        const word = octets.FromText(name)
+        if !IsName(name) || isReserved(word, 0, word.Len()) {
+            self.fail("the name " + name + " cannot be used")
+        }
+        if text.Contains(value, "?>") || !IsWritable(value) {
+            self.fail("a note has its end or a bad character in it")
+        }
+        self.closeTag()
+        self.line()
+        self.data.AddText("<?" + name)
+        if value != "" {
+            self.data.AddText(" " + value)
+        }
+        self.data.AddText("?>")
+    }
+
+    // Ends the element that has begun last.
+    fn End(&self) void {
+        const start = self.starts.Pop() else {
+            self.fail("there is no element to end")
+            return
+        }
+        const from = usize.From(start / 2)
+        if self.isOpen {
+            self.isOpen = false
+            self.data.AddText("/>")
+        } else {
+            self.line()
+            self.data.AddText("</")
+            self.data.AddPart(self.names, from, self.names.Len())
+            self.data.Push(62)
+        }
+        self.names.Resize(from, 0)
+        self.hasText = start % 2 == 1
+    }
+
+    // Takes away what is ready, so that a large document does not fill the
+    // memory. What `Finish` returns belongs behind all of it.
+    fn Take(&self) octets.Octets {
+        replace self.data with octets.New()
+    }
+
+    // Returns the document, or what is left of it after `Take`. Elements that
+    // are open still are ended. Nothing can be written any more.
+    fn Finish(&self) Result<octets.Octets, String> {
+        while !self.starts.IsEmpty() {
+            self.End()
+        }
+        if !self.hasRoot {
+            self.fail("there is no element")
+        }
+        if self.problem != "" return .Err(text.Copy(self.problem))
+        if self.indent != "" {
+            self.data.Push(10)
+        }
+        .Ok(self.Take())
+    }
+
+    // Tells whether the last name, which starts at a place, was there before.
+    fn isTaken(self, start usize) bool {
+        const mark = self.taken.Part(start, self.taken.Len())
+        const found = self.taken.FindPart(mark, 0) else {
+            return false
+        }
+        found < start
+    }
+
+    fn fail(&self, message String) void {
+        if self.problem == "" {
+            self.problem = text.Copy(message)
+        }
+    }
+
+    fn closeTag(&self) void {
+        if self.isOpen {
+            self.data.Push(62)
+            self.isOpen = false
+        }
+    }
+
+    // Goes to a new line when that does not change what the document says.
+    fn line(&self) void {
+        if self.indent == "" || self.hasText || self.data.IsEmpty() return
+        self.data.Push(10)
+        var at usize = 0
+        while at < self.starts.Len() {
+            self.data.AddText(self.indent)
+            at += 1
+        }
+    }
+
+    // Writes a text with references for what has a meaning. Blanks that a
+    // reader would change get references too.
+    fn escape(&self, value String, isValue bool) void {
+        const words = octets.FromText(value)
+        if !isAllAllowed(words) {
+            self.fail("a text has a character that XML does not allow")
+        }
+        var from usize = 0
+        var at usize = 0
+        while at < words.Len() {
+            const byte = words.At(at)
+            at += 1
+            if byte > 62 continue
+            if byte > 38 && byte != 60 && byte != 62 || byte == 32 continue
+            const name = escaped(byte, isValue)
+            if name == "" continue
+            self.data.AddPart(words, from, at - 1)
+            self.data.AddText(name)
+            from = at
+        }
+        self.data.AddPart(words, from, words.Len())
+    }
+}
+
+fn escaped(byte u64, isValue bool) String {
+    if byte == 60 return "&lt;"
+    // Only `]]>` needs this, but it does no harm elsewhere.
+    if byte == 62 return "&gt;"
+    if byte == 38 return "&amp;"
+    if byte == 13 return "&#13;"
+    if isValue return escapedInValue(byte)
+    ""
+}
+
+fn escapedInValue(byte u64) String {
+    if byte == 34 return "&quot;"
+    if byte == 10 return "&#10;"
+    if byte == 9 return "&#9;"
+    ""
+}
+
+// Tells whether XML can hold all characters of a text. Only a few cannot be
+// written, not even with references: most of those below the space.
+fn IsWritable(value String) bool {
+    isAllAllowed(octets.FromText(value))
+}
+
+fn isAllAllowed(words octets.Octets) bool {
+    var at usize = 0
+    while at < words.Len() {
+        const byte = words.At(at)
+        if (byte < 32 || byte == 239) && !isAllowed(signAt(words, at).code) {
+            return false
+        }
+        at += 1
+    }
+    true
+}
+
+// Begins a document without any blanks between the elements.
+fn NewWriter() Writer {
+    NewIndented("")
+}
+
+// Begins a document that people can read well: each element is on a line of
+// its own and starts further to the right than the one around it. Nothing is
+// added next to text.
+fn NewIndented(indent String) Writer {
+    Writer {
+        data = octets.New()
+        names = octets.New()
+        starts = vec.NewWords()
+        indent = text.Copy(indent)
+        isOpen = false
+        hasText = false
+        hasRoot = false
+        taken = octets.New()
+        problem = ""
+    }
+}

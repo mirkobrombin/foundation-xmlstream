@@ -1,0 +1,148 @@
+package xmlstream
+
+import octets
+import std.text
+
+@total
+fn isBlank(byte u64) bool {
+    byte == 32 || byte == 10 || byte == 13 || byte == 9
+}
+
+@total
+fn isDigit(byte u64) bool {
+    byte >= 48 && byte <= 57
+}
+
+@total
+fn isLetter(byte u64) bool {
+    byte >= 97 && byte <= 122 || byte >= 65 && byte <= 90
+}
+
+// Tells whether a character may stand in a document at all.
+@total
+fn isAllowed(code u64) bool {
+    if code < 32 return code == 9 || code == 10 || code == 13
+    if code >= 55296 && code < 57344 return false
+    code != 65534 && code != 65535 && code <= 1114111
+}
+
+@total
+fn isIn(code u64, first u64, last u64) bool {
+    code >= first && code <= last
+}
+
+@total
+fn startsLow(code u64) bool {
+    if code < 128 return isLetter(code) || code == 95 || code == 58
+    isIn(code, 192, 767) && code != 215 && code != 247 ||
+        isIn(code, 880, 8191) && code != 894
+}
+
+// Tells whether a character may be the first of a name.
+@total
+fn startsName(code u64) bool {
+    if code < 8192 return startsLow(code)
+    if code < 12289 {
+        return isIn(code, 8204, 8205) || isIn(code, 8304, 8591) ||
+            isIn(code, 11264, 12271)
+    }
+    isIn(code, 12289, 55295) || isIn(code, 63744, 64975) ||
+        isIn(code, 65008, 65533) || isIn(code, 65536, 983039)
+}
+
+// Tells whether a character may be in a name behind the first one.
+@total
+fn goesOnName(code u64) bool {
+    if isDigit(code) || code == 45 || code == 46 || code == 183 return true
+    startsName(code) || isIn(code, 768, 879) || isIn(code, 8255, 8256)
+}
+
+// A character and how many bytes it has.
+struct sign {
+    code u64
+    size usize
+}
+
+// Reads a character of data that is known to be UTF-8.
+fn signAt(data octets.Octets, at usize) sign {
+    const first = data.At(at)
+    if first < 128 return sign { code = first size = 1 }
+    const second = data.At(at + 1) % 64
+    if first < 224 {
+        return sign { code = first % 32 * 64 + second size = 2 }
+    }
+    const third = second * 64 + data.At(at + 2) % 64
+    if first < 240 {
+        return sign { code = first % 16 * 4096 + third size = 3 }
+    }
+    const last = third * 64 + data.At(at + 3) % 64
+    sign { code = first % 8 * 262144 + last size = 4 }
+}
+
+// Returns the end of the name that starts at a place, or the place itself when
+// there is none.
+fn nameEnd(data octets.Octets, start usize) usize {
+    var at = start
+    while at < data.Len() {
+        const byte = data.At(at)
+        if isLetter(byte) {
+            at += 1
+            continue
+        }
+        const next = signAt(data, at)
+        if at == start && !startsName(next.code) return start
+        if !goesOnName(next.code) return at
+        at += next.size
+    }
+    at
+}
+
+// Tells whether a text can be the name of an element or an attribute.
+fn IsName(value String) bool {
+    isName(octets.FromText(value))
+}
+
+fn isName(data octets.Octets) bool {
+    !data.IsEmpty() && nameEnd(data, 0) == data.Len()
+}
+
+// Tells whether bytes are the same as a text.
+fn isSame(data octets.Octets, start usize, end usize, value String) bool {
+    const size = u64.From(end - start)
+    if size != text.ByteLen(value) return false
+    var at u64 = 0
+    while at < size {
+        const byte = text.ByteAt(value, at) else {
+            return false
+        }
+        if byte != data.At(start + usize.From(at)) return false
+        at += 1
+    }
+    true
+}
+
+// Tells whether bytes are the same as other bytes of the same data.
+fn isAlike(
+    data octets.Octets,
+    first usize,
+    firstEnd usize,
+    second usize,
+    secondEnd usize
+) bool {
+    const size = firstEnd - first
+    if size != secondEnd - second return false
+    var at usize = 0
+    while at < size {
+        if data.At(first + at) != data.At(second + at) return false
+        at += 1
+    }
+    true
+}
+
+// Returns a part of data that is known to be UTF-8.
+fn wordsOf(data octets.Octets, start usize, end usize) String {
+    const out = data.Part(start, end).Text() else {
+        return ""
+    }
+    out
+}

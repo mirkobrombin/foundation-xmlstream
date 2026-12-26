@@ -1,0 +1,93 @@
+package xmlstream
+
+import charset
+import octets
+import std.text
+
+// Returns a document in UTF-8, without the mark at its start.
+fn unified(data octets.Octets) Result<octets.Octets, String> {
+    match charset.Sniff(data) {
+        Some(mark): {
+            const body = data.Part(mark.Size, data.Len())
+            return converted(body, mark.Charset)
+        }
+        None: {}
+    }
+    const wide = wideName(data)
+    if wide != "" return named(data, wide)
+    const label = declaredEncoding(data)
+    if label == "" return named(data, "utf-8")
+    // The first bytes would look different if this were true.
+    if text.StartsWith(label, "utf-16") return named(data, "utf-8")
+    named(data, label)
+}
+
+fn named(data octets.Octets, label String) Result<octets.Octets, String> {
+    const found = charset.Find(label) else {
+        return .Err("the encoding " + label + " is not known")
+    }
+    converted(data, found)
+}
+
+fn converted(
+    data octets.Octets,
+    from charset.Charset
+) Result<octets.Octets, String> {
+    if from.Name == "UTF-8" {
+        if data.Text().IsNone() return .Err("the document is not UTF-8")
+        return .Ok(data.Copy())
+    }
+    const decoded = charset.Decode(data, from)
+    if decoded.Faults > 0 {
+        return .Err("the document is not " + from.Name)
+    }
+    .Ok(octets.FromText(decoded.Text))
+}
+
+// Knows UTF-16 without a mark by the first two characters, `<?`.
+fn wideName(data octets.Octets) String {
+    if data.Len() < 4 return ""
+    const first = data.Big(0, 4)
+    if first == 0x003C003F return "utf-16be"
+    if first == 0x3C003F00 return "utf-16le"
+    ""
+}
+
+// Returns the end of `<?xml ... ?>`, or zero when there is none.
+fn declarationEnd(data octets.Octets) usize {
+    if !data.Holds(octets.FromText("<?xml"), 0) return 0
+    if data.Len() < 6 || !isBlank(data.At(5)) return 0
+    const end = data.FindPart(octets.FromText("?>"), 5) else {
+        return 0
+    }
+    end + 2
+}
+
+// Returns what the declaration says, in small letters.
+fn declaredEncoding(data octets.Octets) String {
+    const end = declarationEnd(data)
+    if end == 0 return ""
+    const head = data.Part(0, end)
+    const found = head.FindPart(octets.FromText("encoding"), 0) else {
+        return ""
+    }
+    var at = found + 8
+    while at < end && (isBlank(head.At(at)) || head.At(at) == 61) {
+        at += 1
+    }
+    if at >= end return ""
+    const close = head.Find(head.At(at), at + 1) else {
+        return ""
+    }
+    var out = octets.New()
+    at += 1
+    while at < close {
+        var byte = head.At(at)
+        if byte >= 65 && byte <= 90 {
+            byte += 32
+        }
+        out.Push(byte)
+        at += 1
+    }
+    wordsOf(out, 0, out.Len())
+}

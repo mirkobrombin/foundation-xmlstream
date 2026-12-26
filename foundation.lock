@@ -1,0 +1,10 @@
+format foundation.lock/v1
+root xmlstream 0.1.0
+target linux
+package charset 0.1.0 sha256:8568a1e7bb38cdab099d3da9324a06fd41871f4b2717f9d3c94f14db0785ccd6 registry foundation
+package octets 0.1.5 sha256:e4846da215d3abcac6be82613f2a97f2bbb91a00f7f258f76017457e9f6ad2c5 registry foundation
+package vec 0.1.3 sha256:b6a526821706771e865f4e45cd5e50c9e7b7e1ea757f58741f7233b5cd1fd30c registry foundation
+edge charset octets
+edge xmlstream charset
+edge xmlstream octets
+edge xmlstream vec

@@ -1,0 +1,272 @@
+package xmlstream
+
+import octets
+import std.text
+import vec
+
+// Tells what the reader stands at.
+enum Kind {
+    // An element begins.
+    Start
+    // An element ends. `<a/>` begins and ends.
+    End
+    // Text between the elements, or a section of `CDATA`.
+    Text
+    // A comment.
+    Comment
+    // A note for a program, such as `<?php ... ?>`.
+    Instruction
+    // The document type, which is read over.
+    Doctype
+    // The document is over.
+    Finished
+}
+
+// Reads a document from its start to its end.
+struct Reader {
+    data octets.Octets
+    at usize
+    // Holds where the current thing started, for errors.
+    begin usize
+    // Hold the name of the current element.
+    nameStart usize
+    nameEnd usize
+    // Hold the text of what is current.
+    start usize
+    end usize
+    // Tells that the text is written as it is meant.
+    isPlain bool
+    // Tells that `&` has no meaning in the text.
+    isRaw bool
+    // Tells that the element which has just begun has nothing in it.
+    isEmpty bool
+    // Tells that the last element has ended, but can be asked still.
+    isOver bool
+    hasRoot bool
+    hasDoctype bool
+    // Each has the start and the end of the name, and of the value.
+    attributes vec.Rows
+    // Each has the start and the end of the name, and how many bindings there
+    // were before.
+    open vec.Rows
+    // Each has the start and the end of the prefix, and of the address.
+    bindings vec.Rows
+    fault Option<Error>
+
+    // Goes to the next thing. An error is returned again each time.
+    fn Next(&self) Result<Kind, Error> {
+        match copyFault(self.fault) {
+            Some(fault): {
+                return .Err(fault)
+            }
+            None: {}
+        }
+        const kind = self.step() else message {
+            const fault = self.faultAt(message)
+            const again = fault.Copy()
+            self.fault = .Some(again)
+            return .Err(fault)
+        }
+        .Ok(kind)
+    }
+
+    // Returns the name of the element that begins or ends, or of a note for a
+    // program, as it is written.
+    fn Name(self) String {
+        wordsOf(self.data, self.nameStart, self.nameEnd)
+    }
+
+    // Returns the name without its prefix.
+    fn Local(self) String {
+        wordsOf(self.data, self.localStart(), self.nameEnd)
+    }
+
+    // Tells whether an element that begins or ends has a name. Prefixes do not
+    // count. This is faster than `Local`.
+    fn Is(self, local String) bool {
+        isSame(self.data, self.localStart(), self.nameEnd, local)
+    }
+
+    // Returns the address of the name space of the element. It is empty when
+    // the element is in none, and missing when its prefix was not declared.
+    fn Space(self) Option<String> {
+        const start = self.localStart()
+        if start == self.nameStart return self.SpaceOf("")
+        self.SpaceOf(wordsOf(self.data, self.nameStart, start - 1))
+    }
+
+    // Returns the address that a prefix stands for here. An empty prefix asks
+    // for elements without one.
+    fn SpaceOf(self, prefix String) Option<String> {
+        const data = octets.FromText(prefix)
+        self.addressOf(prefix, self.bindingOf(data))
+    }
+
+    // Returns an attribute of the element that begins, by its name as it is
+    // written.
+    fn Attribute(self, name String) Option<String> {
+        var row usize = 0
+        while row < self.attributes.Len() {
+            if self.isNamed(row, name) return .Some(self.valueAt(row))
+            row += 1
+        }
+        .None
+    }
+
+    // Returns an attribute, or another text when there is none.
+    fn AttributeOr(self, name String, fallback String) String {
+        const found = self.Attribute(name) else {
+            return text.Copy(fallback)
+        }
+        found
+    }
+
+    // Counts the attributes of the element that begins.
+    fn Count(self) usize {
+        self.attributes.Len()
+    }
+
+    // Returns the attribute at a place, counted from zero. A place that is not
+    // there panics.
+    fn AttributeAt(self, index usize) Attribute {
+        Attribute {
+            Name = wordsOf(
+                self.data,
+                usize.From(self.attributes.At(index, 0)),
+                usize.From(self.attributes.At(index, 1))
+            )
+            Value = self.valueAt(index)
+        }
+    }
+
+    // Returns the text, the comment, or what follows the name of a note for a
+    // program.
+    fn Text(self) String {
+        if self.isPlain return wordsOf(self.data, self.start, self.end)
+        var out = octets.New()
+        self.AddText(&out)
+        wordsOf(out, 0, out.Len())
+    }
+
+    // Adds the text to some bytes. This is faster than `Text`.
+    fn AddText(self, &out octets.Octets) void {
+        if self.isPlain {
+            out.AddPart(self.data, self.start, self.end)
+            return
+        }
+        var manner style = .Words
+        if self.isRaw {
+            manner = .Raw
+        }
+        addDecoded(&out, self.data, self.start, self.end, manner)
+    }
+
+    // Counts the elements that have begun and not ended.
+    fn Depth(self) usize {
+        if self.isOver return self.open.Len() - 1
+        self.open.Len()
+    }
+
+    // Goes to the end of the element that has begun.
+    fn Skip(&self) Result<void, Error> {
+        const depth = self.Depth()
+        while self.Depth() >= depth && depth > 0 {
+            const kind = self.Next() else reason {
+                return .Err(reason)
+            }
+            if isFinished(kind) return .Ok
+        }
+        .Ok
+    }
+
+    // Returns all the text in the element that has begun, that of the elements
+    // inside too, and goes to its end.
+    fn Inside(&self) Result<String, Error> {
+        var out = octets.New()
+        self.AddInside(&out) else reason {
+            return .Err(reason)
+        }
+        .Ok(wordsOf(out, 0, out.Len()))
+    }
+
+    // Adds all the text in the element that has begun to some bytes, and goes
+    // to its end.
+    fn AddInside(&self, &out octets.Octets) Result<void, Error> {
+        const depth = self.Depth()
+        while self.Depth() >= depth && depth > 0 {
+            const kind = self.Next() else reason {
+                return .Err(reason)
+            }
+            if isText(kind) {
+                self.AddText(&out)
+            }
+        }
+        .Ok
+    }
+}
+
+// An attribute of an element.
+struct Attribute {
+    // Holds the name as it is written, with its prefix.
+    Name String
+    // Holds the value, with references such as `&lt;` replaced.
+    Value String
+}
+
+fn copyFault(fault Option<Error>) Option<Error> {
+    match fault {
+        Some(known): .Some(known.Copy())
+        None: .None
+    }
+}
+
+fn isFinished(kind Kind) bool {
+    match kind {
+        Finished: true
+        _: false
+    }
+}
+
+fn isText(kind Kind) bool {
+    match kind {
+        Text: true
+        _: false
+    }
+}
+
+// Begins to read a document. It is UTF-8 unless it says something else at its
+// start, by its first bytes or by an `encoding`.
+fn NewReader(data octets.Octets) Reader {
+    var made = Reader {
+        data = octets.New()
+        at = 0
+        begin = 0
+        nameStart = 0
+        nameEnd = 0
+        start = 0
+        end = 0
+        isPlain = true
+        isRaw = false
+        isEmpty = false
+        isOver = false
+        hasRoot = false
+        hasDoctype = false
+        attributes = vec.NewRows(4)
+        open = vec.NewRows(3)
+        bindings = vec.NewRows(4)
+        fault = .None
+    }
+    match unified(data) {
+        Ok(words): {
+            made.data = words
+        }
+        Err(message): {
+            made.fault = .Some(Error {
+                Line = 1
+                Column = 1
+                Message = message
+            })
+        }
+    }
+    made
+}

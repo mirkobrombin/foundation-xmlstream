@@ -1,0 +1,309 @@
+package xmlstream
+
+import octets
+import std.format
+import std.text
+
+fn shown(value String) String {
+    var out = octets.New()
+    const data = octets.FromText(value)
+    var at usize = 0
+    while at < data.Len() {
+        const byte = data.At(at)
+        if byte < 32 {
+            out.AddText("%" + format.U64(byte) + ";")
+        } else {
+            out.Push(byte)
+        }
+        at += 1
+    }
+    wordsOf(out, 0, out.Len())
+}
+
+fn attributesIn(from Reader) String {
+    var out = ""
+    var at usize = 0
+    while at < from.Count() {
+        const one = from.AttributeAt(at)
+        out += " " + one.Name + "=" + shown(one.Value)
+        at += 1
+    }
+    out
+}
+
+fn toldOf(from Reader, kind Kind) String {
+    match kind {
+        Start: "<" + from.Name() + attributesIn(from) + ">"
+        End: "</" + from.Name() + ">"
+        Text: "[" + shown(from.Text()) + "]"
+        Comment: "!" + from.Text() + "!"
+        Instruction: "?" + from.Name() + "|" + from.Text() + "?"
+        Doctype: "DOCTYPE " + from.Name() + "|" + from.Text() + "|"
+        Finished: "."
+    }
+}
+
+// Returns all that a reader tells about a document.
+fn readAll(data octets.Octets) String {
+    var from = NewReader(data)
+    var out = ""
+    while true {
+        const kind = from.Next() else reason {
+            return Reason(reason)
+        }
+        out += toldOf(from, kind)
+        if isFinished(kind) break
+    }
+    out
+}
+
+// Returns a character that no document may have.
+fn low() String {
+    var out = octets.New()
+    out.Push(1)
+    wordsOf(out, 0, out.Len())
+}
+
+fn read(words String) String {
+    readAll(octets.FromText(words))
+}
+
+test "documents are read" {
+    const document = "<?xml version=\"1.0\"?>\n<!-- c --><a x='1' y=\"&lt;" +
+        "2\t&#233;\n\">t &amp; u<b/><c:d >\r\n]]<![CDATA[ x & <y>\r]]></c:d>" +
+        "<?go now ?></a >\n<!--e-->\n"
+    const wanted = "! c !<a x=1 y=<2 é >[t & u]<b></b><c:d>[%10;]]]" +
+        "[ x & <y>%10;]</c:d>?go|now ?</a>!e!."
+    expect(read(document) == wanted)
+    const kept = read("<a b='&#10;&#9;&#13;\r\n'>&#13;&#x20AC;\r</a>")
+    expect(kept == "<a b=%10;%9;%13; >[%13;€%10;]</a>.")
+}
+
+test "document types are read over" {
+    const head = "<!DOCTYPE r SYSTEM \"a>b\" [<!ELEMENT r ANY><!-- \" ]> -->" +
+        "<?p ' ?><!ATTLIST r a CDATA \"]>\">]>"
+    expect(text.EndsWith(read(head + "<r/>"), "]|<r></r>."))
+    expect(read(head) == "line 1, column " + format.U64(
+            text.ByteLen(head) + 1
+        ) + ": there is no element")
+}
+
+test "faults are found" {
+    const documents = [
+        "", "  \n", "x", "<a>", "<a></b>", "</a>", "<a/><b/>", "<a/>x",
+        "<a x=1/>", "<a x='1' x='2'/>", "<a x='1'y='2'/>", "<a x='<'/>",
+        "<a>&no;</a>", "<a>&#0;</a>", "<a>& </a>", "<a>]]></a>",
+        "<a><!-- -- --></a>", "<a><!-- </a>", "<a><![CDATA[</a>", "<1/>",
+        " <?xml version='1.0'?><a/>", "<?xml version='2.0'?><a/>",
+        "<?xml encoding='utf-8'?><a/>", "<a>\n\n é", "<a", "<", "<a/",
+        "<!DOCTYPE a", "<a/><!DOCTYPE a>", "<!x>", "<a b/>", "<a b='",
+        "<a><?xML ?></a>", "<?p", "<?p!?><a/>", "<a b='&lt'/>",
+        "<?xml version='1.0' encoding='none'?><a/>"
+    ]
+    var count = 0
+    for document in documents {
+        const told = read(document)
+        if text.Contains(told, "line ") {
+            count += 1
+        } else {
+            panic(document + ": " + told)
+        }
+    }
+    expect(count == 37)
+    expect(read("<a>\n é &no;</a>") ==
+        "line 2, column 5: the entity no is not known")
+    expect(read("<a>" + low() + "</a>") ==
+        "line 1, column 4: a character is not allowed")
+}
+
+test "an error comes again" {
+    var from = NewReader(octets.FromText("<a></b>"))
+    expect(wordOr(from.Next()) == "ok")
+    const first = wordOr(from.Next())
+    expect(first == "line 1, column 4: the element a ends as b")
+    expect(wordOr(from.Next()) == first)
+}
+
+fn wordOr(outcome Result<Kind, Error>) String {
+    match outcome {
+        Ok(kind): "ok"
+        Err(reason): Reason(reason)
+    }
+}
+
+test "other encodings are read" {
+    const wide = [
+        "fffe3c006100e9002f003e00", "feff003c006100e9002f003e",
+        "efbbbf3c61c3a92f3e"
+    ]
+    for digits in wide {
+        const data = octets.FromHex(digits) else {
+            panic("no digits")
+        }
+        expect(readAll(data) == "<aé></aé>.")
+    }
+    const head = "<?xml version='1.0' encoding=\"ISO-8859-1\" ?><a>"
+    var old = octets.FromText(head)
+    old.Push(233)
+    old.AddText("</a>")
+    expect(readAll(old) == "<a>[é]</a>.")
+    var bad = octets.FromText("<a>")
+    bad.Push(233)
+    bad.AddText("</a>")
+    expect(readAll(bad) == "line 1, column 1: the document is not UTF-8")
+}
+
+fn skipped(&from Reader) bool {
+    match from.Skip() {
+        Ok: true
+        Err(reason): false
+    }
+}
+
+fn go(&from Reader, name String) void {
+    while true {
+        const kind = from.Next() else reason {
+            panic(Reason(reason))
+        }
+        match kind {
+            Start: {
+                if from.Is(name) return
+            }
+            Finished: panic("no " + name)
+            _: {}
+        }
+    }
+}
+
+test "name spaces are found" {
+    const document = "<a xmlns='urn:one' xmlns:p='urn:&amp;two'><p:b/>" +
+        "<c xmlns=''><d/></c><p:e xmlns:p='urn:three'/><p:f/><q:g/></a>"
+    var from = NewReader(octets.FromText(document))
+    const names = ["a", "b", "d", "e", "f", "g"]
+    var out = ""
+    for name in names {
+        go(&from, name)
+        const space = from.Space() else {
+            out += "?"
+            continue
+        }
+        out += name + "=" + space + " "
+    }
+    expect(out == "a=urn:one b=urn:&two d= e=urn:three f=urn:&two ?")
+    expect(from.Name() == "q:g" && from.Local() == "g")
+    const known = from.SpaceOf("xml") else {
+        panic("xml is always known")
+    }
+    expect(text.StartsWith(known, "http://www.w3.org/XML/1998"))
+}
+
+test "elements are skipped or read as a whole" {
+    const document = "<a><skip><x>no</x></skip><t k='v'>one <b>two</b>" +
+        "<!-- no --> &lt;<![CDATA[&]]></t><u/><z/></a>"
+    var from = NewReader(octets.FromText(document))
+    go(&from, "skip")
+    expect(skipped(&from) && from.Depth() == 1)
+    go(&from, "t")
+    expect(from.AttributeOr("k", "") == "v")
+    expect(from.AttributeOr("l", "-") == "-")
+    const words = from.Inside() else reason {
+        panic(Reason(reason))
+    }
+    expect(words == "one two <&" && from.Depth() == 1)
+    go(&from, "u")
+    const none = from.Inside() else reason {
+        panic(Reason(reason))
+    }
+    expect(none == "")
+    go(&from, "z")
+    expect(from.Depth() == 2)
+}
+
+fn finished(&to Writer) String {
+    match to.Finish() {
+        Ok(data): wordsOf(data, 0, data.Len())
+        Err(message): "error: " + message
+    }
+}
+
+test "documents are written" {
+    var to = NewWriter()
+    to.Declare()
+    to.Start("a")
+    to.Attribute("x", "<\"'&>\n\t\ré")
+    to.Text("1 < 2 && ]]> \r\n")
+    to.Element("b", "")
+    to.Comment(" c ")
+    to.Instruction("go", "now")
+    to.Element("d", "e")
+    const wanted = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<a x=\"&lt;" +
+        "&quot;'&amp;&gt;&#10;&#9;&#13;é\">1 &lt; 2 &amp;&amp; ]]&gt; " +
+        "&#13;\n<b/><!-- c --><?go now?><d>e</d></a>"
+    const document = finished(&to)
+    expect(document == wanted)
+    expect(read(document) == "<a x=<\"'&>%10;%9;%13;é>[1 < 2 && ]]> " +
+        "%13;%10;]<b></b>! c !?go|now?<d>[e]</d></a>.")
+}
+
+test "documents are written for people" {
+    var to = NewIndented("  ")
+    to.Declare()
+    to.Start("a")
+    to.Start("b")
+    to.Element("c", "x")
+    to.End()
+    to.Start("p")
+    to.Text("some ")
+    to.Element("i", "text")
+    to.End()
+    to.Start("e")
+    const document = finished(&to)
+    const wanted = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<a>\n  <b>\n" +
+        "    <c>x</c>\n  </b>\n  <p>some <i>text</i></p>\n  <e/>\n</a>\n"
+    expect(document == wanted)
+}
+
+fn faulty(change fn(&Writer) void) String {
+    var to = NewWriter()
+    to.Start("a")
+    change(&to)
+    finished(&to)
+}
+
+test "what cannot be written is told at the end" {
+    expect(faulty(fn(&to Writer) void {
+        to.Text(low())
+    }) == "error: a text has a character that XML does not allow")
+    expect(faulty(fn(&to Writer) void {
+        to.Attribute("b", "1")
+        to.Attribute("ab", "1")
+        to.Attribute("b", "2")
+    }) == "error: the attribute b is there twice")
+    expect(faulty(fn(&to Writer) void {
+        to.Text("x")
+        to.Attribute("b", "1")
+    }) == "error: the attribute b comes too late")
+    expect(faulty(fn(&to Writer) void {
+        to.Comment("a-")
+    }) == "error: a comment has two dashes or a bad character in it")
+    expect(faulty(fn(&to Writer) void {
+        to.End()
+        to.End()
+    }) == "error: there is no element to end")
+    expect(faulty(fn(&to Writer) void {
+        to.Element("a b", "")
+    }) == "error: the name a b cannot be used")
+    var none = NewWriter()
+    expect(finished(&none) == "error: there is no element")
+}
+
+test "names are checked" {
+    const good = ["a", "_", "a-b.c1", "é", "p:q", "日本"]
+    for name in good {
+        expect(IsName(name))
+    }
+    const bad = ["", "1", "-a", "a b", "a<", ".", "×"]
+    for name in bad {
+        expect(!IsName(name))
+    }
+}

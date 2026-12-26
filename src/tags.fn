@@ -1,0 +1,260 @@
+package xmlstream
+
+import octets
+
+methods Reader {
+    fn startTag(&self) Result<Kind, String> {
+        if self.open.IsEmpty() && self.hasRoot {
+            return .Err("there is a second element")
+        }
+        const start = self.at + 1
+        const end = nameEnd(self.data, start)
+        if end == start return .Err("a tag has no name")
+        self.nameStart = start
+        self.nameEnd = end
+        self.at = end
+        self.attributesOf() else message {
+            return .Err(message)
+        }
+        if self.data.At(self.at) == 47 {
+            self.isEmpty = true
+            self.at += 1
+        }
+        self.at += 1
+        self.hasRoot = true
+        self.push()
+        .Ok(.Start)
+    }
+
+    // Notes the element and the name spaces that it declares.
+    fn push(&self) void {
+        const before = self.bindings.Len()
+        const row = self.open.Add()
+        self.open.Set(row, 0, u64.From(self.nameStart))
+        self.open.Set(row, 1, u64.From(self.nameEnd))
+        self.open.Set(row, 2, u64.From(before))
+        var at usize = 0
+        while at < self.attributes.Len() {
+            self.bind(at)
+            at += 1
+        }
+    }
+
+    fn bind(&self, row usize) void {
+        const start = usize.From(self.attributes.At(row, 0))
+        const end = usize.From(self.attributes.At(row, 1))
+        if end - start < 5 || !isSame(self.data, start, start + 5, "xmlns") {
+            return
+        }
+        var from = end
+        if end - start > 5 {
+            if self.data.At(start + 5) != 58 return
+            from = start + 6
+        }
+        const made = self.bindings.Add()
+        self.bindings.Set(made, 0, u64.From(from))
+        self.bindings.Set(made, 1, u64.From(end))
+        const valueStart = self.attributes.At(row, 2)
+        const valueEnd = self.attributes.At(row, 3)
+        self.bindings.Set(made, 2, valueStart)
+        self.bindings.Set(made, 3, valueEnd)
+    }
+
+    // Reads attributes up to the end of the tag.
+    fn attributesOf(&self) Result<void, String> {
+        while true {
+            const before = self.at
+            self.blanks()
+            if self.at >= self.data.Len() return .Err("a tag does not end")
+            const byte = self.data.At(self.at)
+            if byte == 62 || self.stands("/>") return .Ok
+            self.begin = self.at
+            if before == self.at {
+                return .Err("a space is missing in a tag")
+            }
+            self.pair() else message {
+                return .Err(message)
+            }
+        }
+        .Ok
+    }
+
+    fn pair(&self) Result<void, String> {
+        const start = self.at
+        const end = nameEnd(self.data, start)
+        if end == start return .Err("an attribute has a bad name")
+        if self.isTaken(start, end) {
+            const name = wordsOf(self.data, start, end)
+            return .Err("the attribute " + name + " is there twice")
+        }
+        self.at = end
+        self.blanks()
+        if !self.stands("=") return .Err("an attribute has no value")
+        self.at += 1
+        self.blanks()
+        const from = self.at + 1
+        const close = self.quoted() else message {
+            return .Err(message)
+        }
+        const row = self.attributes.Add()
+        self.attributes.Set(row, 0, u64.From(start))
+        self.attributes.Set(row, 1, u64.From(end))
+        self.attributes.Set(row, 2, u64.From(from))
+        self.attributes.Set(row, 3, u64.From(close))
+        .Ok
+    }
+
+    fn isTaken(self, start usize, end usize) bool {
+        var row usize = 0
+        while row < self.attributes.Len() {
+            const from = usize.From(self.attributes.At(row, 0))
+            const to = usize.From(self.attributes.At(row, 1))
+            if isAlike(self.data, start, end, from, to) return true
+            row += 1
+        }
+        false
+    }
+
+    // Reads a value between quotes and returns where it ends.
+    fn quoted(&self) Result<usize, String> {
+        if self.at >= self.data.Len() return .Err("a tag does not end")
+        const quote = self.data.At(self.at)
+        if quote != 34 && quote != 39 return .Err("a value has no quotes")
+        var at = self.at + 1
+        while at < self.data.Len() {
+            const byte = self.data.At(at)
+            if byte == quote {
+                self.at = at + 1
+                return .Ok(at)
+            }
+            if byte > 60 && byte != 239 || byte > 38 && byte < 60 {
+                at += 1
+                continue
+            }
+            const next = self.oddValue(at) else message {
+                self.begin = at
+                return .Err(message)
+            }
+            at = next
+        }
+        .Err("a value does not end")
+    }
+
+    fn oddValue(&self, at usize) Result<usize, String> {
+        const byte = self.data.At(at)
+        if byte == 60 return .Err("there is a < in a value")
+        if byte == 38 {
+            const found = referenceAt(self.data, at) else {
+                return .Err(badReference(self.data, at))
+            }
+            return .Ok(found.end)
+        }
+        if isAllowed(signAt(self.data, at).code) return .Ok(at + 1)
+        .Err("a character is not allowed")
+    }
+
+    fn endTag(&self) Result<Kind, String> {
+        const start = self.at + 2
+        const end = nameEnd(self.data, start)
+        const name = wordsOf(self.data, start, end)
+        if self.open.IsEmpty() {
+            return .Err("the element " + name + " did not begin")
+        }
+        const last = self.open.Len() - 1
+        const from = usize.From(self.open.At(last, 0))
+        const to = usize.From(self.open.At(last, 1))
+        if !isAlike(self.data, start, end, from, to) {
+            const wanted = wordsOf(self.data, from, to)
+            return .Err("the element " + wanted + " ends as " + name)
+        }
+        self.nameStart = start
+        self.nameEnd = end
+        self.at = end
+        self.blanks()
+        if !self.stands(">") return .Err("a tag does not end")
+        self.at += 1
+        self.isOver = true
+        .Ok(.End)
+    }
+
+    // Forgets the element that has ended.
+    fn close(&self) void {
+        const last = self.open.Len() - 1
+        const before = usize.From(self.open.At(last, 2))
+        self.bindings.Truncate(before)
+        self.open.Truncate(last)
+    }
+
+    // Returns the place behind the prefix of the current name.
+    fn localStart(self) usize {
+        var at = self.nameStart
+        while at < self.nameEnd {
+            if self.data.At(at) == 58 return at + 1
+            at += 1
+        }
+        self.nameStart
+    }
+
+    fn isNamed(self, row usize, name String) bool {
+        isSame(
+            self.data,
+            usize.From(self.attributes.At(row, 0)),
+            usize.From(self.attributes.At(row, 1)),
+            name
+        )
+    }
+
+    fn valueAt(self, row usize) String {
+        self.valueOf(
+            usize.From(self.attributes.At(row, 2)),
+            usize.From(self.attributes.At(row, 3))
+        )
+    }
+
+    fn valueOf(self, start usize, end usize) String {
+        var at = start
+        while at < end {
+            const byte = self.data.At(at)
+            if byte < 32 || byte == 38 {
+                var out = octets.New()
+                addDecoded(&out, self.data, start, end, .Value)
+                return wordsOf(out, 0, out.Len())
+            }
+            at += 1
+        }
+        wordsOf(self.data, start, end)
+    }
+
+    // Finds the last binding of a prefix.
+    fn bindingOf(self, prefix octets.Octets) Option<usize> {
+        var row = self.bindings.Len()
+        while row > 0 {
+            row -= 1
+            const from = usize.From(self.bindings.At(row, 0))
+            const to = usize.From(self.bindings.At(row, 1))
+            if to - from == prefix.Len() && self.data.Holds(prefix, from) {
+                return .Some(row)
+            }
+        }
+        .None
+    }
+
+    fn addressOf(self, prefix String, row Option<usize>) Option<String> {
+        match row {
+            Some(found): {
+                return .Some(
+                    self.valueOf(
+                        usize.From(self.bindings.At(found, 2)),
+                        usize.From(self.bindings.At(found, 3))
+                    )
+                )
+            }
+            None: {}
+        }
+        if prefix == "" return .Some("")
+        if prefix == "xml" {
+            return .Some("http://www.w3.org/XML/1998/namespace")
+        }
+        .None
+    }
+}
