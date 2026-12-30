@@ -145,9 +145,11 @@ struct Writer {
             self.data.AddText("/>")
         } else {
             self.line()
-            self.data.AddText("</")
-            self.data.AddPart(self.names, from, self.names.Len())
-            self.data.Push(62)
+            var data = self.Take()
+            data.AddText("</")
+            data.AddPart(self.names, from, self.names.Len())
+            data.Push(62)
+            self.data = data
         }
         self.names.Resize(from, 0)
         self.hasText = start % 2 == 1
@@ -200,12 +202,14 @@ struct Writer {
     // Goes to a new line when that does not change what the document says.
     fn line(&self) void {
         if self.indent == "" || self.hasText || self.data.IsEmpty() return
-        self.data.Push(10)
+        var data = self.Take()
+        data.Push(10)
         var at usize = 0
         while at < self.starts.Len() {
-            self.data.AddText(self.indent)
+            data.AddText(self.indent)
             at += 1
         }
+        self.data = data
     }
 
     // Writes a text with references for what has a meaning. Blanks that a
